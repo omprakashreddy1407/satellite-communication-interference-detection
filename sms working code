@@ -1,0 +1,305 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <TinyGPSPlus.h>
+
+// ---------- Pins ----------
+#define GPS_RX_PIN  16   // ESP32 RX2 <- GPS TX
+#define GPS_TX_PIN  17   // ESP32 TX2 -> GPS RX
+#define SIM_RX_PIN  26   // ESP32 RX  <- SIM800L TX
+#define SIM_TX_PIN  27   // ESP32 TX  -> SIM800L RX
+#define BUTTON_PIN  4    // Button between GPIO4 and GND
+#define LED_PIN     25   // LED + 220 ohm resistor to GND
+#define BUZZER_PIN  33   // Active buzzer + to GPIO33, - to GND
+#define OLED_SDA    21   // OLED SDA
+#define OLED_SCL    22   // OLED SCL
+
+// ---------- OLED ----------
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+#define OLED_ADDR     0x3C   // try 0x3D if the screen stays blank
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+bool oledOk = false;
+
+// ---------- Settings ----------
+const char* PHONE_NUMBER = "+916363362750";
+#define SIM_BAUD 9600
+const unsigned long SEND_INTERVAL = 5UL * 60UL * 1000UL;  // 5 minutes
+const unsigned long RETRY_DELAY   = 30UL * 1000UL;        // retry after a failed SMS
+const unsigned long NET_CHECK     = 60UL * 1000UL;        // refresh network info
+
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(2);
+HardwareSerial sim(1);
+
+unsigned long lastSend = 0;
+unsigned long lastAttempt = 0;
+unsigned long lastStatus = 0;
+unsigned long lastBlink = 0;
+unsigned long lastScreen = 0;
+unsigned long lastNet = 0;
+bool sentOnce = false;
+bool attempted = false;
+bool fixBeeped = false;
+bool ledState = false;
+bool netOk = false;
+int  csq = 0;
+int  smsState = 0;   // 0 = none yet, 1 = sent, 2 = failed
+
+// ---------- OLED helpers ----------
+void oledLines(const char* a, const char* b = "", const char* c = "") {
+  if (!oledOk) return;
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("GPS SMS TRACKER");
+  display.setCursor(0, 20);
+  display.println(a);
+  display.setCursor(0, 32);
+  display.println(b);
+  display.setCursor(0, 44);
+  display.println(c);
+  display.display();
+}
+
+void updateScreen(bool hasFix) {
+  if (!oledOk) return;
+  char buf[28];
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+  display.println("GPS SMS TRACKER");
+
+  snprintf(buf, sizeof(buf), "Sat:%lu Fix:%s",
+           (unsigned long)gps.satellites.value(), hasFix ? "YES" : "NO");
+  display.setCursor(0, 12);
+  display.println(buf);
+
+  if (hasFix) {
+    snprintf(buf, sizeof(buf), "Lat:%.6f", gps.location.lat());
+    display.setCursor(0, 24);
+    display.println(buf);
+    snprintf(buf, sizeof(buf), "Lng:%.6f", gps.location.lng());
+    display.setCursor(0, 34);
+    display.println(buf);
+  } else {
+    display.setCursor(0, 24);
+    display.println("Lat: waiting...");
+    display.setCursor(0, 34);
+    display.println("Lng: waiting...");
+  }
+
+  snprintf(buf, sizeof(buf), "Net:%s Sig:%d", netOk ? "OK" : "NO", csq);
+  display.setCursor(0, 46);
+  display.println(buf);
+
+  display.setCursor(0, 56);
+  if (smsState == 1) {
+    snprintf(buf, sizeof(buf), "SMS: sent %lum ago", (millis() - lastSend) / 60000UL);
+    display.println(buf);
+  } else if (smsState == 2) {
+    display.println("SMS: FAILED, retry");
+  } else {
+    display.println("SMS: none yet");
+  }
+  display.display();
+}
+
+// ---------- Buzzer ----------
+void beep(int times, int ms) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(ms);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(ms);
+  }
+}
+
+// ---------- SIM800L ----------
+String readSim(unsigned long ms) {
+  String s;
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    while (sim.available()) {
+      char c = (char)sim.read();
+      Serial.write(c);
+      s += c;
+    }
+  }
+  return s;
+}
+
+String sendAT(const char* cmd, unsigned long waitMs) {
+  sim.println(cmd);
+  return readSim(waitMs);
+}
+
+void updateNet() {
+  String r = sendAT("AT+CREG?", 1000);
+  netOk = (r.indexOf("+CREG: 0,1") >= 0 || r.indexOf("+CREG: 0,5") >= 0);
+  String q = sendAT("AT+CSQ", 1000);
+  int i = q.indexOf("+CSQ:");
+  if (i >= 0) csq = q.substring(i + 6).toInt();
+  lastNet = millis();
+}
+
+bool sendSMS(const String &text) {
+  Serial.println("Sending SMS...");
+  oledLines("Sending SMS...", PHONE_NUMBER);
+  sim.println("AT+CMGF=1");
+  readSim(500);
+  sim.print("AT+CMGS=\"");
+  sim.print(PHONE_NUMBER);
+  sim.println("\"");
+  String prompt = readSim(2000);
+  if (prompt.indexOf('>') < 0) {
+    Serial.println("\nNo > prompt. Is the SIM registered on the network?");
+    sim.write(27);  // ESC cancels
+    readSim(500);
+    beep(1, 800);   // one long beep = failed
+    smsState = 2;
+    return false;
+  }
+  sim.print(text);
+  delay(200);
+  sim.write(26);    // Ctrl+Z sends the message
+  String result = readSim(10000);
+  bool ok = result.indexOf("+CMGS:") >= 0;
+  if (ok) {
+    Serial.println("\nSMS sent.");
+    beep(2, 150);   // two beeps = sent
+    smsState = 1;
+  } else {
+    Serial.println("\nSMS failed.");
+    beep(1, 800);   // one long beep = failed
+    smsState = 2;
+  }
+  return ok;
+}
+
+String buildMessage() {
+  String msg = "GPS location\n";
+  msg += "https://maps.google.com/?q=";
+  msg += String(gps.location.lat(), 6);
+  msg += ",";
+  msg += String(gps.location.lng(), 6);
+  msg += "\nSats: ";
+  msg += String(gps.satellites.value());
+  return msg;
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  if (!oledOk) Serial.println("OLED not found (check wiring or address)");
+
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  sim.begin(SIM_BAUD, SERIAL_8N1, SIM_RX_PIN, SIM_TX_PIN);
+
+  Serial.println("GPS SMS TRACKER");
+  oledLines("Starting...", "Booting SIM800L");
+  digitalWrite(LED_PIN, HIGH);
+  beep(1, 200);                // one beep at power on
+  delay(8000);                 // SIM800L needs time to boot
+
+  oledLines("Checking SIM...");
+  sendAT("AT", 1000);
+  sendAT("AT+CPIN?", 1000);    // expect +CPIN: READY
+  sendAT("AT+CFUN=1", 2000);   // full functionality
+
+  oledLines("Searching network", "Please wait 15 sec");
+  sendAT("AT+COPS=0", 15000);  // search for a network automatically
+  updateNet();
+
+  digitalWrite(LED_PIN, LOW);
+  Serial.println("Setup done. Waiting for GPS fix...");
+  oledLines("Setup done", "Waiting for GPS");
+}
+
+// ---------- Loop ----------
+void loop() {
+  while (gpsSerial.available()) {
+    gps.encode(gpsSerial.read());
+  }
+
+  // A fix counts only while the GPS keeps updating it
+  bool hasFix = gps.location.isValid() && gps.location.age() < 5000;
+
+  // LED: blinks while searching, solid ON with a fix
+  if (hasFix) {
+    digitalWrite(LED_PIN, HIGH);
+    if (!fixBeeped) {
+      beep(3, 100);            // three short beeps when the fix arrives
+      fixBeeped = true;
+    }
+  } else {
+    fixBeeped = false;
+    if (millis() - lastBlink > 500) {
+      lastBlink = millis();
+      ledState = !ledState;
+      digitalWrite(LED_PIN, ledState);
+    }
+  }
+
+  // Refresh the OLED once per second
+  if (millis() - lastScreen > 1000) {
+    lastScreen = millis();
+    updateScreen(hasFix);
+  }
+
+  // Status every 5 seconds in the Serial Monitor
+  if (millis() - lastStatus > 5000) {
+    lastStatus = millis();
+    Serial.print("Satellites: ");
+    Serial.print(gps.satellites.value());
+    Serial.print("  Chars: ");
+    Serial.print(gps.charsProcessed());
+    if (hasFix) {
+      Serial.print("  Lat: ");
+      Serial.print(gps.location.lat(), 6);
+      Serial.print("  Lng: ");
+      Serial.println(gps.location.lng(), 6);
+    } else {
+      Serial.println("  Waiting for fix...");
+    }
+  }
+
+  // Refresh network info every minute
+  if (millis() - lastNet > NET_CHECK) {
+    updateNet();
+  }
+
+  if (!hasFix) return;
+
+  bool buttonPressed = (digitalRead(BUTTON_PIN) == LOW);
+  bool due;
+  if (!sentOnce) {
+    due = !attempted || (millis() - lastAttempt >= RETRY_DELAY);
+  } else {
+    due = (millis() - lastSend >= SEND_INTERVAL);
+  }
+
+  if (buttonPressed || due) {
+    attempted = true;
+    lastAttempt = millis();
+    bool ok = sendSMS(buildMessage());
+    if (ok) {
+      sentOnce = true;
+      lastSend = millis();
+    } else if (sentOnce) {
+      lastSend = millis() - SEND_INTERVAL + RETRY_DELAY;  // retry soon
+    }
+    delay(1000);  // simple debounce
+  }
+}
